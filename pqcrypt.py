@@ -31,6 +31,8 @@ import argon2
 import oqs
 import lzma
 import binascii
+import pyperclip
+import argparse
 from time import sleep
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives import hashes
@@ -177,281 +179,284 @@ def update():
     os.system('pip3 install argon2-cffi -U')
     complete()
 
-def encrypt_decrypt():
-    kems = oqs.get_enabled_KEM_mechanisms()
+# Generate New KEM key Pair
+def gen_kem_keypair(kemalg=None, password=None, armored=None):
 
-    # Generate New key Pair
-    def genkeypair(kemalg):
+    start()
+    if kemalg is None:
+        print('\n--- Supported Ciphers ---\n')
+        print(' 1) Kyber1024 [ Recommended ]')
+        print(' 2) HQC-256')
+        print(' 3) Classic-McEliece-6688128')
+        print(' 4) Classic-McEliece-6688128f')
+        print(' 5) Classic-McEliece-6960119')
+        print(' 6) Classic-McEliece-6960119f')
+        print(' 7) Classic-McEliece-8192128')
+        print(' 8) Classic-McEliece-8192128f')
 
-        start()
+        ch = input('\nEnter choice:')
+        if ch == '1': kemalg = 'Kyber1024'
+        elif ch == '2': kemalg = 'HQC-256'
+        elif ch == '3': kemalg = 'Classic-McEliece-6688128'
+        elif ch == '4': kemalg = 'Classic-McEliece-6688128f'
+        elif ch == '5': kemalg = 'Classic-McEliece-6960119'
+        elif ch == '6': kemalg = 'Classic-McEliece-6960119f'
+        elif ch == '7': kemalg = 'Classic-McEliece-8192128'
+        else: kemalg = 'Classic-McEliece-8192128f'
 
-        if kemalg not in supported_algos_encrypt :
-            print('Algorthim not supported!')
-            fail()
-            return 
+    if kemalg not in supported_algos_encrypt :
+        print('Algorthim not supported!')
+        fail()
+        return
 
-        with oqs.KeyEncapsulation(kemalg) as client:
-            public_key = client.generate_keypair()
-            connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".pub")
-            cursor = connect.cursor()
-            cursor.execute('''create table map ( 
-                        algo  varchar(25) not null,
-                        key BLOB 
-                        )''')
-            cursor.execute('insert into map values (?,?)',(kemalg,public_key))
-            connect.commit()
-            cursor.close()
-            connect.close()
+    with oqs.KeyEncapsulation(kemalg) as client:
+        public_key = client.generate_keypair()
+        connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".pub")
+        cursor = connect.cursor()
+        cursor.execute('''create table map (
+                    algo  varchar(25) not null,
+                    key BLOB
+                    )''')
+        cursor.execute('insert into map values (?,?)',(kemalg,public_key))
+        connect.commit()
+        cursor.close()
+        connect.close()
 
-            secret_key = client.export_secret_key()
+        secret_key = client.export_secret_key()
+        if password is None:
             password = getpass.getpass('Enter Password to protect secret key:')
+        if isinstance(password, str):
             password = bytes(password,'utf-8')
-            salt = os.urandom(16)
-            iv = os.urandom(12)
-            key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
-            aesgcm = AESGCM(key)
-            ciphertext = aesgcm.encrypt(iv, secret_key, salt + bytes(kemalg,'utf-8'))
+        salt = os.urandom(16)
+        iv = os.urandom(12)
+        key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
+        aesgcm = AESGCM(key)
+        ciphertext = aesgcm.encrypt(iv, secret_key, salt + bytes(kemalg,'utf-8'))
 
-            connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".sec")
+        connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".sec")
+        cursor = connect.cursor()
+        cursor.execute('''create table map (
+                    algo varchar(25),
+                    iv   BLOB ,
+                    salt BLOB ,
+                    publickey BLOB ,
+                    key BLOB not null
+                    )''')
+        cursor.execute('insert into map values (?,?,?,?,?)',(kemalg,iv,salt,public_key,ciphertext))
+        connect.commit()
+        cursor.close()
+        connect.close()
+
+        if armored is None:
+            choice = input('Do you need ASCII armoured public key?(Y/N):')
+            armored = choice.lower() == 'y'
+
+        if armored:
+            binary2ascii_publickey(hashlib.md5(public_key).hexdigest()+'.pub')
+            os.remove(hashlib.md5(public_key).hexdigest()+'.pub')
+        complete()
+
+# Encryption Function
+def encrypt(publickey=None, file=None, armored=None):
+
+    start()
+    public_key = ''
+    if publickey is None:
+        publickey = input('Enter Public key:')
+    if os.path.exists(publickey) is False:
+        print('Public Key Not Found!')
+        fail()
+        return
+
+    if publickey.split('.')[1] == 'cpub':
+        publickey = publickey.split('.')[0]+ ascii2binary_publickey(publickey)
+    if file is None:
+        file = input('\nEnter file:')
+    if os.path.exists(file) is False:
+        print('File not found!')
+        fail()
+        return
+
+    try:
+            connect = sqlite3.connect(publickey)
             cursor = connect.cursor()
-            cursor.execute('''create table map ( 
-                        algo varchar(25),
-                        iv   BLOB ,
-                        salt BLOB ,
-                        publickey BLOB ,
-                        key BLOB not null 
-                        )''')
-            cursor.execute('insert into map values (?,?,?,?,?)',(kemalg,iv,salt,public_key,ciphertext))
-            connect.commit()
+            content = cursor.execute('select * from map').fetchall()
+            if len(content) != 1:
+               print('Public Key File Corrupted!')
+               fail()
+               return
             cursor.close()
             connect.close()
+            public_key = content[0][1]
+            kemalg = content[0][0]
+            if kemalg not in supported_algos_encrypt:
+                print('Algorithm not supported!')
+                fail()
+                return
+            with oqs.KeyEncapsulation(kemalg) as server:
+                ciphertext, shared_secret_server = server.encap_secret(public_key)
 
-            choice = input('Do you need ASCII armoured public key?(Y/N):')
-            if choice.lower() == 'y':
-                binary2ascii_publickey(hashlib.md5(public_key).hexdigest()+'.pub')
-                os.remove(hashlib.md5(public_key).hexdigest()+'.pub')
-            complete()
+                # Create session key.
+                hkey = shared_secret_server
+                hkdf = HKDF(
+                                algorithm=hashes.SHA512(),
+                                length=32,
+                                salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
+                                info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
+                            )
 
-    # Encryption Function
-    def encrypt():
+                key = hkdf.derive(hkey)
+                iv = os.urandom(12)
+                aesgcm = AESGCM(key)
 
-        start()
-        public_key = ''
-        publickey = input('Enter Public key:')
-        if os.path.exists(publickey) is False:
-            print('Public Key Not Found!')
-            fail()
-            return
+                try:
+                    f = open(file,'rb')
+                    buffer = f.read()
+                    ctxt = aesgcm.encrypt(iv, buffer, ciphertext)
+                    check(file+'.cry')
+                    connect = sqlite3.connect(file+".cry")
+                    cursor = connect.cursor()
+                    cursor.execute('''create table map (
+                                      iv   BLOB ,
+                                      ctxt BLOB not null ,
+                                      ciphertext BLOB
+                                   )''')
+                    cursor.execute('insert into map values (?,?,?)',(iv,ctxt,ciphertext))
+                    connect.commit()
+                    cursor.close()
+                    connect.close()
+                    complete()
 
-        if publickey.split('.')[1] == 'cpub':
-            publickey = publickey.split('.')[0]+ ascii2binary_publickey(publickey)
-        file = input('\nEnter file:')
-        if os.path.exists(file) is False:
-            print('File not found!')
-            fail()
-            return
-
-        try:
-                connect = sqlite3.connect(publickey)
-                cursor = connect.cursor()
-                content = cursor.execute('select * from map').fetchall()
-                if len(content) != 1:
-                   print('Public Key File Corrupted!')
-                   fail()
-                   return
-                cursor.close()
-                connect.close()
-                public_key = content[0][1]
-                kemalg = content[0][0]
-                if kemalg not in supported_algos_encrypt:
-                    print('Algorithm not supported!')
+                except Exception as e:
+                    print(e)
                     fail()
                     return
-                with oqs.KeyEncapsulation(kemalg) as server:
-                    ciphertext, shared_secret_server = server.encap_secret(public_key)
 
-                    # Create session key.    
-                    hkey = shared_secret_server
-                    hkdf = HKDF(
-                                    algorithm=hashes.SHA512(),
-                                    length=32,
-                                    salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
-                                    info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
-                                )
-
-                    key = hkdf.derive(hkey)
-                    iv = os.urandom(12)
-                    aesgcm = AESGCM(key)
-
-                    try:
-                        f = open(file,'rb')
-                        buffer = f.read()
-                        ctxt = aesgcm.encrypt(iv, buffer, ciphertext)
-                        check(file+'.cry')
-                        connect = sqlite3.connect(file+".cry")
-                        cursor = connect.cursor()
-                        cursor.execute('''create table map ( 
-                                          iv   BLOB ,
-                                          ctxt BLOB not null ,
-                                          ciphertext BLOB
-                                       )''')
-                        cursor.execute('insert into map values (?,?,?)',(iv,ctxt,ciphertext))
-                        connect.commit()
-                        cursor.close()
-                        connect.close()
-                        complete()
-
-                    except Exception as e:
-                        print(e)
-                        fail()
-                        return
-            
+            if armored is None:
                 choice = input('Do you need ASCII armoured Encrypted Message ?(Y/N):')
-                if choice.lower() == 'y':
-                    binary2ascii(file+'.cry','Encrypted Message','.cry','.ccry')
-                    os.remove(file+'.cry')
-           
-        except Exception as e:
-            print(e)
-            fail()
-            return
-    
-    # Decryption Function
-    def decrypt():
-        
-        start()
-        secret_key = ''
-        secretkey = input('Enter Private key:')
-        if os.path.exists(secretkey) is False:
-            print('Private Key not Found!')
-            fail()
-            return
+                armored = choice.lower() == 'y'
+            if armored:
+                binary2ascii(file+'.cry','Encrypted Message','.cry','.ccry')
+                os.remove(file+'.cry')
 
+    except Exception as e:
+        print(e)
+        fail()
+        return
+
+# Decryption Function
+def decrypt(secretkey=None, file=None, password=None, ofile=None):
+    
+    start()
+    secret_key = ''
+    if secretkey is None:
+        secretkey = input('Enter Private key:')
+    if os.path.exists(secretkey) is False:
+        print('Private Key not Found!')
+        fail()
+        return
+
+    if file is None:
         file = input('\nEnter Encrypted file:')
-        if os.path.exists(file) is False:
-            print('File Not Found')
+    if os.path.exists(file) is False:
+        print('File Not Found')
+        fail()
+        return
+
+    if file.endswith('.ccry'):
+        ascii2binary(file,'Encrypted Message','.ccry','.cry')
+        os.remove(file)
+        file = file.replace('.ccry','.cry')
+
+    try:
+        connect = sqlite3.connect(secretkey)
+        cursor = connect.cursor()
+        content = cursor.execute('select * from map').fetchall()
+        if len(content) != 1:
+            print('File Corrupted!')
             fail()
             return
-        
-        if file.endswith('.ccry'):
-            ascii2binary(file,'Encrypted Message','.ccry','.cry')
-            os.remove(file)
-            file = file.replace('.ccry','.cry')
+        cursor.close()
+        connect.close()
+        kemalg = content[0][0]
+        iv = content[0][1]
+        salt = content[0][2]
+        ctxt1 = content[0][4]
+        if password is None:
+            password = getpass.getpass('Enter Password to unlock secret key:')
+        if isinstance(password, str):
+            password = bytes(password,'utf-8')
+        key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
+        aesgcm = AESGCM(key)
 
         try:
-            connect = sqlite3.connect(secretkey)
-            cursor = connect.cursor()
-            content = cursor.execute('select * from map').fetchall()
-            if len(content) != 1:
-                print('File Corrupted!')
-                fail()
-                return
-            cursor.close()
-            connect.close()
-            kemalg = content[0][0]
-            iv = content[0][1]
-            salt = content[0][2]
-            ctxt1 = content[0][4]
-            password = getpass.getpass('Enter Password to unlock secret key:')
-            password = bytes(password,'utf-8')
-            key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
-            aesgcm = AESGCM(key)
-
-            try:
-                secret_key = aesgcm.decrypt(iv, ctxt1, salt + bytes(kemalg,'utf-8'))
-            except Exception as e:
-                print('Incorrect Password or Private key File corrupted!')
-                fail()
-                return
-
-            # Restore Session.
-            client = oqs.KeyEncapsulation(kemalg, secret_key)
-            
-            # unlock payload
-            connect = sqlite3.connect(file)
-            cursor = connect.cursor()
-            content = cursor.execute('select * from map').fetchall()
-            if len(content) != 1:
-                print('File Corrupted!')
-                fail()
-                return
-            cursor.close()
-            connect.close()
-            iv = content[0][0]
-            ctxt = content[0][1]
-            ciphertext = content[0][2]
-            shared_secret_client = client.decap_secret(ciphertext)
-            hkdf = HKDF(
-                        algorithm=hashes.SHA512(),
-                        length=32,
-                        salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
-                        info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
-                        )
-            key = hkdf.derive(shared_secret_client)
-            aesgcm = AESGCM(key)
-
-            try:
-                dump = aesgcm.decrypt(iv, ctxt, ciphertext)
-            except Exception as e:
-                print('Message Integrity Check Failed: Someone has modified contents of message or you choosed Invalid private key?')
-                fail()
-                return
-
-            ofile = input('Enter Name of output file:')
-            with open( ofile,'wb') as b:
-                b.write(dump)
-            complete()
-
+            secret_key = aesgcm.decrypt(iv, ctxt1, salt + bytes(kemalg,'utf-8'))
         except Exception as e:
-            print(e)
+            print('Incorrect Password or Private key File corrupted!')
             fail()
             return
+
+        # Restore Session.
+        client = oqs.KeyEncapsulation(kemalg, secret_key)
+
+        # unlock payload
+        connect = sqlite3.connect(file)
+        cursor = connect.cursor()
+        content = cursor.execute('select * from map').fetchall()
+        if len(content) != 1:
+            print('File Corrupted!')
+            fail()
+            return
+        cursor.close()
+        connect.close()
+        iv = content[0][0]
+        ctxt = content[0][1]
+        ciphertext = content[0][2]
+        shared_secret_client = client.decap_secret(ciphertext)
+        hkdf = HKDF(
+                    algorithm=hashes.SHA512(),
+                    length=32,
+                    salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
+                    info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
+                    )
+        key = hkdf.derive(shared_secret_client)
+        aesgcm = AESGCM(key)
+
+        try:
+            dump = aesgcm.decrypt(iv, ctxt, ciphertext)
+        except Exception as e:
+            print('Message Integrity Check Failed: Someone has modified contents of message or you choosed Invalid private key?')
+            fail()
+            return
+
+        if ofile is None:
+            ofile = input('Enter Name of output file:')
+        with open( ofile,'wb') as b:
+            b.write(dump)
+        complete()
+
+    except Exception as e:
+        print(e)
+        fail()
+        return
+
+def encrypt_decrypt():
+    kems = oqs.get_enabled_KEM_mechanisms()
 
     def menu():
         print('\n --- Encryption/Decryption Mode ---\n')
         print(' 1) Generate key pair')
         print(' 2) Encrypt data')
         print(' 3) Decrypt Data')
+        print(' 4) Encrypt from Clipboard')
+        print(' 5) Decrypt from Clipboard')
         
         while True:
             choice = input('\nEnter choice:')
 
             if choice == '1':
-                print('\n--- Supported Ciphers ---\n')
-                print(' 1) Kyber1024 [ Recommended ]')
-                print(' 2) HQC-256')
-                print(' 3) Classic-McEliece-6688128')
-                print(' 4) Classic-McEliece-6688128f')
-                print(' 5) Classic-McEliece-6960119')
-                print(' 6) Classic-McEliece-6960119f')
-                print(' 7) Classic-McEliece-8192128')
-                print(' 8) Classic-McEliece-8192128f')
-
-                ch = input('\nEnter choice:')
-                if ch == '1':
-                    genkeypair('Kyber1024')
-                    break
-                elif ch == '2':
-                    genkeypair('HQC-256')
-                    break
-                elif ch == '3':
-                    genkeypair('Classic-McEliece-6688128')
-                    break
-                elif ch == '4':
-                    genkeypair('Classic-McEliece-6688128f')
-                    break
-                elif ch == '5':
-                    genkeypair('Classic-McEliece-6960119')
-                    break
-                elif ch == '6':
-                    genkeypair('Classic-McEliece-6960119f')
-                    break
-                elif ch == '7':
-                    genkeypair('Classic-McEliece-8192128')
-                    break
-                else:
-                    genkeypair('Classic-McEliece-8192128f')
-                    break
+                gen_kem_keypair()
+                break
                 
             elif choice == '2':
                 encrypt()
@@ -461,16 +466,25 @@ def encrypt_decrypt():
                 decrypt()
                 break
 
+            elif choice == '4':
+                encrypt_clipboard()
+                break
+
+            elif choice == '5':
+                decrypt_clipboard()
+                break
+
             elif choice in ('c','close','exit') :
                 sys.exit(0)
 
     menu()
 
 # Function to extract public key material from private key.
-def extract_public_key():
+def extract_public_key(secretkey=None, armored=None):
         start()
         count = 0
-        secretkey = input('Enter Private key:')
+        if secretkey is None:
+            secretkey = input('Enter Private key:')
         if os.path.exists(secretkey) is False:
             print('File Not Found!')
             fail()
@@ -511,8 +525,11 @@ def extract_public_key():
             fail()
             return
 
-        choice = input('Do you need ASCII armoured public key?(Y/N):')
-        if choice.lower() == 'y':
+        if armored is None:
+            choice = input('Do you need ASCII armoured public key?(Y/N):')
+            armored = choice.lower() == 'y'
+
+        if armored:
             if count == 1:
                 binary2ascii_publickey(hashlib.md5(public_key).hexdigest()+'.pub')
                 os.remove(hashlib.md5(public_key).hexdigest()+'.pub')
@@ -522,60 +539,97 @@ def extract_public_key():
         complete()
         
 
+# Generate New Signature key Pair
+def gen_sig_keypair(sigalg=None, password=None, armored=None):
+
+    start()
+    if sigalg is None:
+        print('\n--- Supported Algorithms ---\n')
+        print(' 1) Dilithium5 [ Recommended ]')
+        print(' 2) Falcon-1024')
+        print(' 3) SPHINCS+-Haraka-256f-robust')
+        print(' 4) SPHINCS+-Haraka-256f-simple')
+        print(' 5) SPHINCS+-Haraka-256s-robust')
+        print(' 6) SPHINCS+-Haraka-256s-simple')
+        print(' 7) SPHINCS+-SHA256-256f-robust')
+        print(' 8) SPHINCS+-SHA256-256f-simple')
+        print(' 9) SPHINCS+-SHA256-256s-robust')
+        print(' 10) SPHINCS+-SHA256-256s-simple')
+        print(' 11) SPHINCS+-SHAKE256-256f-robust')
+        print(' 12) SPHINCS+-SHAKE256-256f-simple')
+        print(' 13) SPHINCS+-SHAKE256-256s-robust')
+        print(' 14) SPHINCS+-SHAKE256-256s-simple')
+
+        ch = input('\nEnter choice:')
+        if ch == '1': sigalg = 'Dilithium5'
+        elif ch == '2': sigalg = 'Falcon-1024'
+        elif ch == '3': sigalg = 'SPHINCS+-Haraka-256f-robust'
+        elif ch == '4': sigalg = 'SPHINCS+-Haraka-256f-simple'
+        elif ch == '5': sigalg = 'SPHINCS+-Haraka-256s-robust'
+        elif ch == '6': sigalg = 'SPHINCS+-Haraka-256s-simple'
+        elif ch == '7': sigalg = 'SPHINCS+-SHA256-256f-robust'
+        elif ch == '8': sigalg = 'SPHINCS+-SHA256-256f-simple'
+        elif ch == '9': sigalg = 'SPHINCS+-SHA256-256s-robust'
+        elif ch == '10': sigalg = 'SPHINCS+-SHA256-256s-simple'
+        elif ch == '11': sigalg = 'SPHINCS+-SHAKE256-256f-robust'
+        elif ch == '12': sigalg = 'SPHINCS+-SHAKE256-256f-simple'
+        elif ch == '13': sigalg = 'SPHINCS+-SHAKE256-256s-robust'
+        else: sigalg = 'SPHINCS+-SHAKE256-256s-simple'
+
+    if sigalg not in supported_algos_sig:
+        print('Algorithm not supported!')
+        fail()
+        return
+
+    with oqs.Signature(sigalg) as client:
+        public_key = client.generate_keypair()
+        connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".spub")
+        cursor = connect.cursor()
+        cursor.execute('''create table map (
+                    algo  varchar(25) not null,
+                    key BLOB
+                    )''')
+        cursor.execute('insert into map values (?,?)',(sigalg,public_key))
+        connect.commit()
+        cursor.close()
+        connect.close()
+
+        secret_key = client.export_secret_key()
+        if password is None:
+            password = getpass.getpass('Enter Password to protect secret key:')
+        if isinstance(password, str):
+            password = bytes(password,'utf-8')
+        salt = os.urandom(16)
+        iv = os.urandom(12)
+        key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
+        aesgcm = AESGCM(key)
+        ciphertext = aesgcm.encrypt(iv, secret_key, salt + bytes(sigalg,'utf-8'))
+
+        connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".ssec")
+        cursor = connect.cursor()
+        cursor.execute('''create table map (
+                    algo varchar(25),
+                    iv   BLOB ,
+                    salt BLOB ,
+                    publickey BLOB ,
+                    key BLOB not null
+                    )''')
+        cursor.execute('insert into map values (?,?,?,?,?)',(sigalg,iv,salt,public_key,ciphertext))
+        connect.commit()
+        cursor.close()
+        connect.close()
+
+        if armored is None:
+            choice = input('Do you need ASCII armoured public key?(Y/N):')
+            armored = choice.lower() == 'y'
+
+        if armored:
+            binary2ascii_publickey(hashlib.md5(public_key).hexdigest()+'.spub')
+            os.remove(hashlib.md5(public_key).hexdigest()+'.spub')
+        complete()
+
 def sign_verify():
     sigs = oqs.get_enabled_sig_mechanisms()
-
-    # Generate New key Pair
-    def genkeypair(sigalg):
-
-        start()
-
-        if sigalg not in supported_algos_sig:
-            print('Algorithm not supported!')
-            fail()
-            return
-            
-        with oqs.Signature(sigalg) as client:
-            public_key = client.generate_keypair()
-            connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".spub")
-            cursor = connect.cursor()
-            cursor.execute('''create table map ( 
-                        algo  varchar(25) not null,
-                        key BLOB 
-                        )''')
-            cursor.execute('insert into map values (?,?)',(sigalg,public_key))
-            connect.commit()
-            cursor.close()
-            connect.close()
-
-            secret_key = client.export_secret_key()
-            password = getpass.getpass('Enter Password to protect secret key:')
-            password = bytes(password,'utf-8')
-            salt = os.urandom(16)
-            iv = os.urandom(12)
-            key = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
-            aesgcm = AESGCM(key)
-            ciphertext = aesgcm.encrypt(iv, secret_key, salt + bytes(sigalg,'utf-8'))
-
-            connect = sqlite3.connect(hashlib.md5(public_key).hexdigest()+".ssec")
-            cursor = connect.cursor()
-            cursor.execute('''create table map ( 
-                        algo varchar(25),
-                        iv   BLOB ,
-                        salt BLOB ,
-                        publickey BLOB ,
-                        key BLOB not null 
-                        )''')
-            cursor.execute('insert into map values (?,?,?,?,?)',(sigalg,iv,salt,public_key,ciphertext))
-            connect.commit()
-            cursor.close()
-            connect.close()
-            
-            choice = input('Do you need ASCII armoured public key?(Y/N):')
-            if choice.lower() == 'y':
-                binary2ascii_publickey(hashlib.md5(public_key).hexdigest()+'.spub')
-                os.remove(hashlib.md5(public_key).hexdigest()+'.spub')
-            complete()
 
     # Function to Verify Digital Signature
     def verify():
@@ -778,49 +832,8 @@ def sign_verify():
                 print(' 13) SPHINCS+-SHAKE256-256s-robust')
                 print(' 14) SPHINCS+-SHAKE256-256s-simple')
 
-                ch = input('\nEnter choice:')
-                if ch == '1':
-                    genkeypair('Dilithium5')
-                    break
-                elif ch == '2':
-                    genkeypair('Falcon-1024')
-                    break
-                elif ch == '3':
-                    genkeypair('SPHINCS+-Haraka-256f-robust')
-                    break
-                elif ch == '4':
-                    genkeypair('SPHINCS+-Haraka-256f-simple')
-                    break
-                elif ch == '5':
-                    genkeypair('SPHINCS+-Haraka-256s-robust')
-                    break
-                elif ch == '6':
-                    genkeypair('SPHINCS+-Haraka-256s-simple')
-                    break
-                elif ch == '7':
-                    genkeypair('SPHINCS+-SHA256-256f-robust')
-                    break
-                elif ch == '8':
-                    genkeypair('SPHINCS+-SHA256-256f-simple')
-                    break
-                elif ch == '9':
-                    genkeypair('SPHINCS+-SHA256-256s-robust')
-                    break
-                elif ch == '10':
-                    genkeypair('SPHINCS+-SHA256-256s-simple')
-                    break
-                elif ch == '11':
-                    genkeypair('SPHINCS+-SHAKE256-256f-robust')
-                    break
-                elif ch == '12':
-                    genkeypair('SPHINCS+-SHAKE256-256f-simple')
-                    break
-                elif ch == '13':
-                    genkeypair('SPHINCS+-SHAKE256-256s-robust')
-                    break
-                else: 
-                    genkeypair('SPHINCS+-SHAKE256-256s-simple')
-                    break
+                gen_sig_keypair()
+                break
 
             elif choice == '2':
                 sign()
@@ -852,6 +865,218 @@ me on https://github.com/anish-m-code
           ''')
     sleep(5)
 
+def delete_key(file=None):
+    start()
+    if file is None:
+        file = input(' Enter key/file to delete:')
+    if os.path.exists(file):
+        os.remove(file)
+        print(f' {file} deleted successfully.')
+        complete()
+    else:
+        print(' File not found!')
+        fail()
+
+def import_key(choice=None, src=None, armored=None, dest=None):
+    start()
+    if choice is None:
+        print(' 1) Import from file')
+        print(' 2) Import from armored string')
+        choice = input('\n Enter choice:')
+
+    if choice == '1':
+        if src is None:
+            src = input(' Enter source file path:')
+        if os.path.exists(src):
+            filename = os.path.basename(src)
+            with open(src, 'rb') as f_in:
+                with open(filename, 'wb') as f_out:
+                    f_out.write(f_in.read())
+            print(f' Imported as {filename}')
+            complete()
+        else:
+            print(' Source file not found!')
+            fail()
+    elif choice == '2':
+        if armored is None:
+            armored = input(' Paste armored string:')
+        if dest is None:
+            dest = input(' Enter destination filename (e.g., key.cspub):')
+        with open(dest, 'w') as f:
+            f.write(armored)
+        print(f' Armored key saved to {dest}')
+        # If it was meant to be converted to binary immediately:
+        if dest.endswith('.cspub') or dest.endswith('.cpub'):
+             ascii2binary_publickey(dest)
+             print(' Also converted to binary format.')
+        complete()
+
+def encrypt_clipboard(publickey=None):
+    start()
+    if publickey is None:
+        publickey = input('Enter Public key:')
+    if os.path.exists(publickey) is False:
+        print('Public Key Not Found!')
+        fail()
+        return
+
+    if publickey.split('.')[1] == 'cpub':
+        publickey = publickey.split('.')[0]+ ascii2binary_publickey(publickey)
+
+    text = pyperclip.paste()
+    if not text:
+        print('Clipboard is empty!')
+        fail()
+        return
+
+    buffer = text.encode('utf-8')
+
+    try:
+        connect = sqlite3.connect(publickey)
+        cursor = connect.cursor()
+        content = cursor.execute('select * from map').fetchall()
+        if len(content) != 1:
+            print('Public Key File Corrupted!')
+            fail()
+            return
+        cursor.close()
+        connect.close()
+
+        public_key = content[0][1]
+        kemalg = content[0][0]
+
+        with oqs.KeyEncapsulation(kemalg) as server:
+            ciphertext, shared_secret_server = server.encap_secret(public_key)
+            hkey = shared_secret_server
+            hkdf = HKDF(
+                algorithm=hashes.SHA512(),
+                length=32,
+                salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
+                info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
+            )
+            key = hkdf.derive(hkey)
+            iv = os.urandom(12)
+            aesgcm = AESGCM(key)
+
+            ctxt = aesgcm.encrypt(iv, buffer, ciphertext)
+
+            # Save to a temporary file to use existing armored conversion if needed,
+            # or just put to clipboard.
+            # The user might want the armored result in clipboard.
+
+            temp_cry = 'clipboard_data.cry'
+            check(temp_cry)
+            connect = sqlite3.connect(temp_cry)
+            cursor = connect.cursor()
+            cursor.execute('create table map (iv BLOB, ctxt BLOB not null, ciphertext BLOB)')
+            cursor.execute('insert into map values (?,?,?)', (iv, ctxt, ciphertext))
+            connect.commit()
+            cursor.close()
+            connect.close()
+
+            binary2ascii(temp_cry, 'Encrypted Message', '.cry', '.ccry')
+            with open('clipboard_data.ccry', 'r') as f:
+                armored_result = f.read()
+
+            pyperclip.copy(armored_result)
+            os.remove(temp_cry)
+            os.remove('clipboard_data.ccry')
+
+            print(' Encrypted text from clipboard and put armored result back to clipboard.')
+            complete()
+
+    except Exception as e:
+        print(e)
+        fail()
+
+def decrypt_clipboard(secretkey=None, password=None):
+    start()
+    if secretkey is None:
+        secretkey = input('Enter Private key:')
+    if os.path.exists(secretkey) is False:
+        print('Private Key not Found!')
+        fail()
+        return
+
+    armored_text = pyperclip.paste()
+    if '--- PQP Encrypted Message ---' not in armored_text:
+        print('No armored encrypted message found in clipboard!')
+        fail()
+        return
+
+    temp_ccry = 'clipboard_data.ccry'
+    with open(temp_ccry, 'w') as f:
+        f.write(armored_text)
+
+    ascii2binary(temp_ccry, 'Encrypted Message', '.ccry', '.cry')
+    file = 'clipboard_data.cry'
+
+    try:
+        connect = sqlite3.connect(secretkey)
+        cursor = connect.cursor()
+        content = cursor.execute('select * from map').fetchall()
+        if len(content) != 1:
+            print('File Corrupted!')
+            fail()
+            return
+        cursor.close()
+        connect.close()
+
+        kemalg = content[0][0]
+        iv_sec = content[0][1]
+        salt = content[0][2]
+        ctxt_sec = content[0][4]
+
+        if password is None:
+            password = getpass.getpass('Enter Password to unlock secret key:')
+        if isinstance(password, str):
+            password = bytes(password,'utf-8')
+        key_sec = argon2.low_level.hash_secret_raw(password, salt, 12, 2097152, 4, 32, argon2.low_level.Type.ID, 19)
+        aesgcm_sec = AESGCM(key_sec)
+
+        secret_key = aesgcm_sec.decrypt(iv_sec, ctxt_sec, salt + bytes(kemalg,'utf-8'))
+        client = oqs.KeyEncapsulation(kemalg, secret_key)
+
+        connect = sqlite3.connect(file)
+        cursor = connect.cursor()
+        content = cursor.execute('select * from map').fetchall()
+        if len(content) != 1:
+            print('File Corrupted!')
+            fail()
+            return
+        cursor.close()
+        connect.close()
+
+        iv = content[0][0]
+        ctxt = content[0][1]
+        ciphertext = content[0][2]
+
+        shared_secret_client = client.decap_secret(ciphertext)
+        hkdf = HKDF(
+            algorithm=hashes.SHA512(),
+            length=32,
+            salt=b'\xba\xc7\\\x9cQV\xd8\xce\xc7\xae\xc6i\xde\xdf`&\xf4|\x1dc\xc9\xf5\xf7/\x0f>\x9e\xeb5\x98\xb4\xfb',
+            info=b'\xa3x\xeb\x95\x03\xd1\xccv\xab\x15I\xd0\xd6\x0f\x8f,\n\xcb\x89\xb8\x17 1cjeQ\x0b\xd7\x93\x15\xad',
+        )
+        key = hkdf.derive(shared_secret_client)
+        aesgcm = AESGCM(key)
+
+        dump = aesgcm.decrypt(iv, ctxt, ciphertext)
+        result_text = dump.decode('utf-8')
+
+        pyperclip.copy(result_text)
+        print(' Decrypted text put to clipboard.')
+
+        os.remove(temp_ccry)
+        os.remove(file)
+        complete()
+
+    except Exception as e:
+        if os.path.exists(temp_ccry): os.remove(temp_ccry)
+        if os.path.exists(file): os.remove(file)
+        print(e)
+        fail()
+
 def main_menu():
 
     print('\n --- PQcrypt : Post Quantum Cryptography Toolkit --- \n')
@@ -860,8 +1085,10 @@ def main_menu():
     print(' 2) Digitally Sign/Verify Data')
     print(' 3) Check Fingerprint of Public key')
     print(' 4) Export/Extract Public key from Private key')
-    print(' 5) Update Dependencies')
-    print(' 6) About')
+    print(' 5) Delete Key')
+    print(' 6) Import Key')
+    print(' 7) Update Dependencies')
+    print(' 8) About')
     ch = input('\nEnter choice:')
     if ch == '1':
         encrypt_decrypt()
@@ -872,20 +1099,107 @@ def main_menu():
     elif ch == '4':
         extract_public_key()
     elif ch == '5':
-        update()
+        delete_key()
     elif ch == '6':
+        import_key()
+    elif ch == '7':
+        update()
+    elif ch == '8':
         about()
     elif ch in ('exit','c','close'):
         sys.exit(0)
     else:
         return
 
-while True:
-    try:
-        main_menu()
-    except KeyboardInterrupt:
-        print('Good bye! Exiting ...')
-        sys.exit(0)
-    except Exception as e:
-        print(e)
-        sys.exit(1)
+def cli():
+    parser = argparse.ArgumentParser(description='PQcrypt: Post Quantum Cryptography Toolkit')
+    subparsers = parser.add_subparsers(dest='command')
+
+    # Gen KEM Key
+    genkem = subparsers.add_parser('genkem', help='Generate KEM key pair')
+    genkem.add_argument('--algo', help='Algorithm to use', choices=supported_algos_encrypt)
+    genkem.add_argument('--password', help='Password to protect secret key')
+    genkem.add_argument('--armored', action='store_true', help='Generate ASCII armored public key')
+
+    # Gen SIG Key
+    gensig = subparsers.add_parser('gensig', help='Generate Signature key pair')
+    gensig.add_argument('--algo', help='Algorithm to use', choices=supported_algos_sig)
+    gensig.add_argument('--password', help='Password to protect secret key')
+    gensig.add_argument('--armored', action='store_true', help='Generate ASCII armored public key')
+
+    # Delete
+    delete = subparsers.add_parser('delete', help='Delete a key or file')
+    delete.add_argument('file', help='File to delete')
+
+    # Import
+    import_p = subparsers.add_parser('import', help='Import a key')
+    import_p.add_argument('--file', help='Source file to import')
+    import_p.add_argument('--armored', help='Armored string to import')
+    import_p.add_argument('--dest', help='Destination filename')
+
+    # Export
+    export = subparsers.add_parser('export', help='Extract public key from private key')
+    export.add_argument('privkey', help='Private key file')
+    export.add_argument('--armored', action='store_true', help='Generate ASCII armored public key')
+
+    # Encrypt Clipboard
+    enc_clip = subparsers.add_parser('enc-clip', help='Encrypt text from clipboard')
+    enc_clip.add_argument('pubkey', help='Public key file')
+
+    # Decrypt Clipboard
+    dec_clip = subparsers.add_parser('dec-clip', help='Decrypt text from clipboard')
+    dec_clip.add_argument('privkey', help='Private key file')
+    dec_clip.add_argument('--password', help='Password for private key')
+
+    # Encrypt File
+    enc_file = subparsers.add_parser('encrypt', help='Encrypt a file')
+    enc_file.add_argument('--pubkey', required=True, help='Public key file')
+    enc_file.add_argument('--file', required=True, help='File to encrypt')
+    enc_file.add_argument('--armored', action='store_true', help='Generate ASCII armored result')
+
+    # Decrypt File
+    dec_file = subparsers.add_parser('decrypt', help='Decrypt a file')
+    dec_file.add_argument('--privkey', required=True, help='Private key file')
+    dec_file.add_argument('--file', required=True, help='Encrypted file')
+    dec_file.add_argument('--password', help='Password for private key')
+    dec_file.add_argument('--ofile', help='Output filename')
+
+    args = parser.parse_args()
+
+    if args.command == 'genkem':
+        gen_kem_keypair(args.algo, args.password, args.armored)
+    elif args.command == 'gensig':
+        gen_sig_keypair(args.algo, args.password, args.armored)
+    elif args.command == 'delete':
+        delete_key(args.file)
+    elif args.command == 'import':
+        if args.file:
+            import_key(choice='1', src=args.file)
+        elif args.armored is not None:
+            import_key(choice='2', armored=args.armored, dest=args.dest)
+        else:
+            import_key()
+    elif args.command == 'export':
+        extract_public_key(args.privkey, args.armored)
+    elif args.command == 'enc-clip':
+        encrypt_clipboard(args.pubkey)
+    elif args.command == 'dec-clip':
+        decrypt_clipboard(args.privkey, args.password)
+    elif args.command == 'encrypt':
+        encrypt(args.pubkey, args.file, args.armored)
+    elif args.command == 'decrypt':
+        decrypt(args.privkey, args.file, args.password, args.ofile)
+    else:
+        # Interactive mode
+        while True:
+            try:
+                main_menu()
+            except KeyboardInterrupt:
+                print('Good bye! Exiting ...')
+                sys.exit(0)
+            except Exception as e:
+                print(e)
+                sys.exit(1)
+
+if __name__ == '__main__':
+    cli()
